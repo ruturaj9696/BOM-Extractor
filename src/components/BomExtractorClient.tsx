@@ -5,6 +5,8 @@ import {
   Check,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   Loader2,
   RefreshCw,
@@ -13,6 +15,12 @@ import {
 import { BomDocument, BomRow, normalizeBomDocument } from "@/lib/bom-schema";
 import { RenderedPage, renderFileToPageImages } from "@/lib/pdf-renderer";
 
+interface OpenRouterModelOption {
+  id: string;
+  name: string;
+  supportsStructuredOutputs: boolean;
+}
+
 interface HealthStatus {
   connected: boolean;
   baseUrl: string;
@@ -20,15 +28,47 @@ interface HealthStatus {
   modelAvailable: boolean;
   availableModels: string[];
   error?: string;
+  openrouter?: {
+    envKeyConfigured: boolean;
+    configuredModel: string;
+    freeVisionModels: OpenRouterModelOption[];
+  };
 }
 
 interface ExtractMeta {
+  provider: "ollama" | "openrouter";
   model: string;
   durationMs: number;
   pagesProcessed: number;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
 }
 
 type ActiveTab = "table" | "json";
+type ProviderMode = "auto" | "ollama" | "openrouter";
+
+const FALLBACK_OPENROUTER_MODELS: OpenRouterModelOption[] = [
+  {
+    id: "nvidia/nemotron-3.5-super-vl:free",
+    name: "NVIDIA: Nemotron 3.5 Super VL (free)",
+    supportsStructuredOutputs: true,
+  },
+  {
+    id: "google/gemma-4-31b-it:free",
+    name: "Google: Gemma 4 31B (free)",
+    supportsStructuredOutputs: false,
+  },
+  {
+    id: "google/gemma-4-26b-a4b-it:free",
+    name: "Google: Gemma 4 26B A4B (free)",
+    supportsStructuredOutputs: false,
+  },
+  {
+    id: "openrouter/free",
+    name: "OpenRouter: Free Models Router",
+    supportsStructuredOutputs: true,
+  },
+];
 
 export default function BomExtractorClient() {
   const formHeadingId = useId();
@@ -37,10 +77,20 @@ export default function BomExtractorClient() {
   const tableTabId = useId();
   const jsonTabId = useId();
   const progressId = useId();
+  const apiKeyInputId = useId();
+  const apiKeyHintId = useId();
+  const openrouterModelId = useId();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [provider, setProvider] = useState<ProviderMode>("auto");
+  const [openrouterApiKey, setOpenrouterApiKey] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [openrouterModel, setOpenrouterModel] = useState(
+    "nvidia/nemotron-3.5-super-vl:free",
+  );
+
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [renderedPages, setRenderedPages] = useState<RenderedPage[]>([]);
   const [activePageIndex, setActivePageIndex] = useState(0);
@@ -66,6 +116,9 @@ export default function BomExtractorClient() {
       const res = await fetch("/api/health", { cache: "no-store" });
       const data = (await res.json()) as HealthStatus;
       setHealth(data);
+      if (data.openrouter?.configuredModel) {
+        setOpenrouterModel((prev) => prev || data.openrouter!.configuredModel);
+      }
     } catch {
       setHealth({
         connected: false,
@@ -74,6 +127,11 @@ export default function BomExtractorClient() {
         modelAvailable: false,
         availableModels: [],
         error: "Unable to reach /api/health.",
+        openrouter: {
+          envKeyConfigured: false,
+          configuredModel: "nvidia/nemotron-3.5-super-vl:free",
+          freeVisionModels: FALLBACK_OPENROUTER_MODELS,
+        },
       });
     }
   }
@@ -103,7 +161,7 @@ export default function BomExtractorClient() {
       setPhase("idle");
       setProgressValue(undefined);
       setStatusMessage(
-        `Ready: ${pages.length} page${pages.length === 1 ? "" : "s"} loaded. Click "Extract BOM JSON" to run local Ollama.`,
+        `Ready: ${pages.length} page${pages.length === 1 ? "" : "s"} loaded. Click "Extract BOM JSON" to run extraction.`,
       );
     } catch (err) {
       setRenderedPages([]);
@@ -120,6 +178,16 @@ export default function BomExtractorClient() {
     if (!selectedFile) {
       setErrorMessage("Please select a PDF or image file first.");
       fileInputRef.current?.focus();
+      return;
+    }
+
+    const hasOpenRouterKey = Boolean(
+      openrouterApiKey.trim() || health?.openrouter?.envKeyConfigured,
+    );
+    if (provider === "openrouter" && !hasOpenRouterKey) {
+      setErrorMessage(
+        "Enter an OpenRouter API key (or set OPENROUTER_API_KEY in .env.local) to use OpenRouter free models.",
+      );
       return;
     }
 
@@ -144,12 +212,19 @@ export default function BomExtractorClient() {
       const mergedRows: BomRow[] = [];
       let documentTitle = "";
       let totalDurationMs = 0;
-      let modelName = health?.configuredModel || "qwen3-vl:4b-instruct";
+      let usedProvider: "ollama" | "openrouter" =
+        provider === "openrouter" ? "openrouter" : "ollama";
+      let modelName =
+        provider === "openrouter"
+          ? openrouterModel
+          : health?.configuredModel || "qwen3-vl:4b-instruct";
+      let fallbackUsed = false;
+      let fallbackReason: string | undefined;
 
       for (let i = 0; i < pages.length; i++) {
         const page = pages[i];
         setStatusMessage(
-          `Extracting page ${i + 1} of ${pages.length} with local Ollama (${modelName})...`,
+          `Extracting page ${i + 1} of ${pages.length} (${provider === "auto" ? "Auto: Ollama -> OpenRouter" : provider})...`,
         );
 
         const response = await fetch("/api/extract", {
@@ -160,6 +235,9 @@ export default function BomExtractorClient() {
             pageNumber: i + 1,
             totalPages: pages.length,
             previousTitle: documentTitle || undefined,
+            provider,
+            openrouterApiKey: openrouterApiKey.trim() || undefined,
+            openrouterModel,
           }),
         });
 
@@ -179,9 +257,13 @@ export default function BomExtractorClient() {
         if (payload.meta) {
           totalDurationMs += Number(payload.meta.durationMs || 0);
           if (payload.meta.model) modelName = payload.meta.model;
+          if (payload.meta.provider) usedProvider = payload.meta.provider;
+          if (payload.meta.fallbackUsed) fallbackUsed = true;
+          if (payload.meta.fallbackReason) {
+            fallbackReason = payload.meta.fallbackReason;
+          }
         }
 
-        // Show progressive results after each page finishes
         setResult(
           normalizeBomDocument({
             documentTitle: documentTitle || "Bill of Material",
@@ -198,13 +280,16 @@ export default function BomExtractorClient() {
 
       setResult(finalDocument);
       setExtractMeta({
+        provider: usedProvider,
         model: modelName,
         durationMs: totalDurationMs,
         pagesProcessed: pages.length,
+        fallbackUsed,
+        fallbackReason,
       });
       setPhase("done");
       setStatusMessage(
-        `Extracted ${finalDocument.items.length} row${finalDocument.items.length === 1 ? "" : "s"} across ${pages.length} page${pages.length === 1 ? "" : "s"}.`,
+        `Extracted ${finalDocument.items.length} row${finalDocument.items.length === 1 ? "" : "s"} across ${pages.length} page${pages.length === 1 ? "" : "s"} using ${usedProvider === "openrouter" ? "OpenRouter" : "Ollama"} (${modelName}).`,
       );
     } catch (err) {
       setPhase("error");
@@ -261,14 +346,26 @@ export default function BomExtractorClient() {
   const isBusy = phase === "rendering" || phase === "extracting";
   const activePage = renderedPages[activePageIndex];
   const formattedJson = result ? JSON.stringify(result, null, 2) : "";
+  const freeModels =
+    health?.openrouter?.freeVisionModels &&
+    health.openrouter.freeVisionModels.length > 0
+      ? health.openrouter.freeVisionModels
+      : FALLBACK_OPENROUTER_MODELS;
 
-  const healthState = !health
+  const ollamaReady = Boolean(health?.connected && health?.modelAvailable);
+  const openrouterKeyReady = Boolean(
+    openrouterApiKey.trim() || health?.openrouter?.envKeyConfigured,
+  );
+
+  const ollamaPillState = !health
     ? "warn"
-    : health.connected && health.modelAvailable
+    : ollamaReady
       ? "ok"
       : health.connected
         ? "warn"
         : "error";
+
+  const openrouterPillState = openrouterKeyReady ? "ok" : "warn";
 
   return (
     <main className="app-shell">
@@ -279,28 +376,44 @@ export default function BomExtractorClient() {
             Upload a Bill of Material PDF or scanned table image. Columns are
             normalized automatically to fixed JSON keys (<code>no</code>,{" "}
             <code>item</code>, <code>make</code>, <code>description</code>)
-            regardless of column order or header names, powered by local Ollama.
+            using local Ollama with automatic fallback to OpenRouter free
+            vision models.
           </p>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-          <div className="status-pill" data-state={healthState}>
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "0.5rem",
+          }}
+        >
+          <div className="status-pill" data-state={ollamaPillState}>
             <span className="status-dot" aria-hidden="true" />
             {!health && "Checking Ollama..."}
-            {health && health.connected && health.modelAvailable && (
+            {health && ollamaReady && (
               <span>Ollama Ready: {health.configuredModel}</span>
             )}
             {health && health.connected && !health.modelAvailable && (
-              <span>Model missing: {health.configuredModel}</span>
+              <span>Ollama Missing: {health.configuredModel}</span>
             )}
             {health && !health.connected && <span>Ollama Offline</span>}
           </div>
+
+          <div className="status-pill" data-state={openrouterPillState}>
+            <span className="status-dot" aria-hidden="true" />
+            {openrouterKeyReady
+              ? "OpenRouter Fallback Ready"
+              : "OpenRouter Key Not Set"}
+          </div>
+
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => void refreshHealth()}
-            aria-label="Refresh Ollama status"
-            title="Refresh Ollama status"
+            aria-label="Refresh provider status"
+            title="Refresh provider status"
           >
             <RefreshCw size={15} aria-hidden="true" />
           </button>
@@ -308,10 +421,10 @@ export default function BomExtractorClient() {
       </header>
 
       <div className="workspace-grid">
-        {/* Left Column: Upload Form & PDF Page Preview */}
+        {/* Left Column: Upload Form, Provider Settings & PDF Page Preview */}
         <section className="card" aria-labelledby={formHeadingId}>
           <h2 id={formHeadingId} className="card-title">
-            1. Upload Document
+            1. Upload Document &amp; Provider
           </h2>
 
           <form
@@ -374,6 +487,122 @@ export default function BomExtractorClient() {
               </div>
             )}
 
+            <fieldset className="provider-fieldset">
+              <legend>Vision Provider</legend>
+              <div className="radio-group">
+                <label className="radio-option">
+                  <input
+                    type="radio"
+                    name="providerMode"
+                    value="auto"
+                    checked={provider === "auto"}
+                    onChange={() => setProvider("auto")}
+                  />
+                  <span>
+                    Auto (Local Ollama, fallback to OpenRouter free models)
+                  </span>
+                </label>
+
+                <label className="radio-option">
+                  <input
+                    type="radio"
+                    name="providerMode"
+                    value="ollama"
+                    checked={provider === "ollama"}
+                    onChange={() => setProvider("ollama")}
+                  />
+                  <span>
+                    Local Ollama only (
+                    {health?.configuredModel || "qwen3-vl:4b-instruct"})
+                  </span>
+                </label>
+
+                <label className="radio-option">
+                  <input
+                    type="radio"
+                    name="providerMode"
+                    value="openrouter"
+                    checked={provider === "openrouter"}
+                    onChange={() => setProvider("openrouter")}
+                  />
+                  <span>OpenRouter Free Vision Models</span>
+                </label>
+              </div>
+
+              {provider !== "ollama" && (
+                <div className="openrouter-fields">
+                  <div className="field-group">
+                    <label htmlFor={openrouterModelId} className="field-label">
+                      OpenRouter Free Vision Model
+                    </label>
+                    <select
+                      id={openrouterModelId}
+                      name="openrouterModel"
+                      className="select-input"
+                      value={openrouterModel}
+                      onChange={(e) => setOpenrouterModel(e.target.value)}
+                    >
+                      {freeModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} ({m.id})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="field-group">
+                    <label htmlFor={apiKeyInputId} className="field-label">
+                      OpenRouter API Key{" "}
+                      {health?.openrouter?.envKeyConfigured
+                        ? "(Optional — configured in .env.local)"
+                        : "(Required for OpenRouter)"}
+                    </label>
+                    <div className="password-row">
+                      <input
+                        id={apiKeyInputId}
+                        name="openrouterApiKey"
+                        type={showApiKey ? "text" : "password"}
+                        className="text-input"
+                        value={openrouterApiKey}
+                        onChange={(e) => setOpenrouterApiKey(e.target.value)}
+                        placeholder={
+                          health?.openrouter?.envKeyConfigured
+                            ? "Using OPENROUTER_API_KEY from .env.local"
+                            : "sk-or-v1-..."
+                        }
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        aria-describedby={apiKeyHintId}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        aria-pressed={showApiKey}
+                        aria-label={
+                          showApiKey
+                            ? "Hide OpenRouter API key"
+                            : "Show OpenRouter API key"
+                        }
+                        onClick={() => setShowApiKey((prev) => !prev)}
+                      >
+                        {showApiKey ? (
+                          <EyeOff size={16} aria-hidden="true" />
+                        ) : (
+                          <Eye size={16} aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                    <span id={apiKeyHintId} className="field-hint">
+                      Used only when OpenRouter runs (in OpenRouter mode or when
+                      local Ollama is unavailable in Auto mode).
+                    </span>
+                  </div>
+                </div>
+              )}
+            </fieldset>
+
             <div className="actions-row">
               <button
                 type="submit"
@@ -429,6 +658,13 @@ export default function BomExtractorClient() {
 
             {!isBusy && statusMessage && !errorMessage && (
               <div className="alert alert-info">{statusMessage}</div>
+            )}
+
+            {extractMeta?.fallbackUsed && (
+              <div className="alert alert-warn">
+                Local Ollama was unavailable ({extractMeta.fallbackReason}).
+                Automatically fell back to OpenRouter ({extractMeta.model}).
+              </div>
             )}
 
             {errorMessage && (
@@ -581,8 +817,12 @@ export default function BomExtractorClient() {
                             color: "var(--text-muted)",
                           }}
                         >
-                          ({result.items.length} rows &bull; {extractMeta.model}{" "}
-                          &bull; {(extractMeta.durationMs / 1000).toFixed(1)}s)
+                          ({result.items.length} rows &bull;{" "}
+                          {extractMeta.provider === "openrouter"
+                            ? "OpenRouter"
+                            : "Ollama"}
+                          : {extractMeta.model} &bull;{" "}
+                          {(extractMeta.durationMs / 1000).toFixed(1)}s)
                         </span>
                       )}
                     </caption>
@@ -629,4 +869,3 @@ export default function BomExtractorClient() {
     </main>
   );
 }
-
